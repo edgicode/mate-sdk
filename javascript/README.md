@@ -5,7 +5,7 @@ JavaScript/TypeScript SDK foundation for Edgicode Mate AI Platform. API host def
 ## Install
 
 ```bash
-npm install @mood810/mate-ai
+npm install @edgicode/mate-ai
 ```
 
 Node.js 18+ is required. Set `MATE_API_KEY=sk-mate-...` in server-side environment. Optional `MATE_BASE_URL` changes API origin.
