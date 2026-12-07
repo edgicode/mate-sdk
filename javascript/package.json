@@ -1,0 +1,55 @@
+{
+  "name": "mate-ai",
+  "version": "0.1.0",
+  "description": "JavaScript and TypeScript SDK for Edgicode Mate AI Platform",
+  "license": "MIT",
+  "author": "Edgicode <support@edgicode.com>",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/edgicode/mate-sdk.git",
+    "directory": "javascript"
+  },
+  "homepage": "https://github.com/edgicode/mate-sdk#readme",
+  "bugs": {
+    "url": "https://github.com/edgicode/mate-sdk/issues"
+  },
+  "keywords": [
+    "ai",
+    "llm",
+    "mate-ai",
+    "edgicode",
+    "model-router",
+    "sdk"
+  ],
+  "type": "module",
+  "main": "./dist/index.cjs",
+  "module": "./dist/index.js",
+  "types": "./dist/index.d.ts",
+  "exports": {
+    ".": {
+      "types": "./dist/index.d.ts",
+      "import": "./dist/index.js",
+      "require": "./dist/index.cjs"
+    }
+  },
+  "files": [
+    "dist",
+    "README.md",
+    "LICENSE"
+  ],
+  "scripts": {
+    "build": "tsup src/index.ts --format esm,cjs --dts",
+    "test": "vitest run test",
+    "typecheck": "tsc --noEmit",
+    "prepublishOnly": "npm run typecheck && npm test && npm run build"
+  },
+  "engines": {
+    "node": ">=18"
+  },
+  "devDependencies": {
+    "tsup": "^8.3.0",
+    "typescript": "^5.7.2",
+    "vitest": "^2.1.8",
+    "@types/node": "^22.10.2"
+  }
+}
