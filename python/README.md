@@ -5,7 +5,7 @@ Python SDK for Edgicode Mate AI Platform. API host default: `https://ai-api.edgi
 ## Install
 
 ```bash
-pip install mate-ai
+pip install edgicode-mate-ai
 ```
 
 Python 3.9+ is required. Set `MATE_API_KEY=sk-mate-...` in your server environment. Optional `MATE_BASE_URL` changes the API origin.
