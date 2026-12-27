@@ -4,15 +4,15 @@ build-backend = "hatchling.build"
 
 [project]
 name = "edgicode-mate-ai"
-version = "0.1.0"
-description = "Python SDK for Edgicode Mate AI Platform"
+version = "1.1.0"
+description = "Official Python SDK for the Mate AI platform"
 readme = "README.md"
 license = "MIT"
 license-files = ["LICENSE"]
 authors = [{ name = "Edgicode", email = "support@edgicode.com" }]
 requires-python = ">=3.9"
 dependencies = ["httpx>=0.27,<1"]
-keywords = ["ai", "llm", "mate-ai", "edgicode", "model-router", "sdk"]
+keywords = ["mate-ai", "edgicode", "ai", "llm", "sdk", "openai-compatible"]
 classifiers = [
   "Programming Language :: Python :: 3",
   "License :: OSI Approved :: MIT License",
@@ -20,7 +20,7 @@ classifiers = [
 ]
 
 [project.urls]
-Homepage = "https://github.com/edgicode/mate-sdk#readme"
+Homepage = "https://ai-platform.edgicode.com/docs/libraries"
 Repository = "https://github.com/edgicode/mate-sdk"
 Issues = "https://github.com/edgicode/mate-sdk/issues"
 
@@ -33,3 +33,9 @@ packages = ["src/mate_ai"]
 [tool.pytest.ini_options]
 testpaths = ["tests"]
 asyncio_mode = "auto"
+
+[tool.mypy]
+python_version = "3.9"
+warn_unused_ignores = true
+check_untyped_defs = true
+no_implicit_optional = true

@@ -1,6 +1,8 @@
 from __future__ import annotations
 
 import asyncio
+from datetime import datetime, timezone
+from email.utils import parsedate_to_datetime
 import json
 import os
 import random
@@ -9,196 +11,362 @@ from typing import Any, AsyncIterator, Dict, Iterator, Mapping, Optional
 
 import httpx
 
-from ._errors import MateAPIError, MateConnectionError, MateRateLimitError, MateTimeoutError
+from ._errors import APIConnectionError, APITimeoutError, MateAPIError, MateError
+from ._streaming import aparse_sse_stream, parse_sse_stream
 from ._version import __version__
+from .resources.batches import AsyncBatches, Batches
+from .resources.chat import AsyncChat, Chat
+from .resources.models import AsyncModels, Models
 
 DEFAULT_BASE_URL = "https://ai-api.edgicode.com"
-RETRYABLE = {408, 409, 429, 500, 502, 503, 504}
+DEFAULT_TIMEOUT = 60.0
+DEFAULT_MAX_RETRIES = 2
 
 
-def _parse_error(raw: str) -> Optional[dict]:
-    try:
-        data = json.loads(raw)
-    except ValueError:
-        return None
-    if isinstance(data, dict):
-        if isinstance(data.get("error"), dict):
-            return data["error"]
-        if "message" in data:
-            return data
-    return None
+def _should_retry_status(status: int) -> bool:
+    return status in (408, 409, 429) or status >= 500
 
 
-def _raise_for(response: httpx.Response, raw: str) -> None:
-    body = _parse_error(raw) or {"message": raw or f"HTTP {response.status_code}"}
-    rid = response.headers.get("x-request-id") or response.headers.get("request-id")
-    cls = MateRateLimitError if response.status_code == 429 else MateAPIError
-    raise cls(body, response.status_code, rid, raw)
-
-
-def _backoff(attempt: int, retry_after: Optional[str] = None) -> float:
-    if retry_after:
+def _retry_delay(attempt: int, retry_after_header: Optional[str]) -> float:
+    if retry_after_header:
         try:
-            s = float(retry_after)
-            if s >= 0:
-                return min(s, 30.0)
+            seconds = float(retry_after_header)
+            if seconds >= 0:
+                return min(seconds, 30.0)
         except ValueError:
             pass
-    return min(0.5 * 2 ** attempt + random.random() * 0.25, 10.0)
-
-
-def _iter_sse(lines: Iterator[str]) -> Iterator[Dict[str, Any]]:
-    data: list = []
-    for line in lines:
-        if line == "":
-            if data:
-                payload = "\n".join(data)
-                data = []
-                if payload != "[DONE]":
-                    yield _decode_event(payload)
-            continue
-        if line.startswith("data:"):
-            data.append(line[5:].strip())
-    if data and "\n".join(data) != "[DONE]":
-        yield _decode_event("\n".join(data))
-
-
-def _decode_event(payload: str) -> Dict[str, Any]:
-    try:
-        return json.loads(payload)
-    except ValueError as e:
-        raise MateConnectionError("Mate sent an invalid SSE event.", body=payload) from e
-
-
-class _Base:
-    def __init__(self, api_key: Optional[str], base_url: Optional[str], timeout: float,
-                 max_retries: int, default_headers: Optional[Mapping[str, str]]) -> None:
-        key = api_key if api_key is not None else os.environ.get("MATE_API_KEY")
-        if not key:
-            raise ValueError("Mate API key is required. Pass api_key or set MATE_API_KEY.")
-        self.api_key = key
-        self.base_url = (base_url or os.environ.get("MATE_BASE_URL") or DEFAULT_BASE_URL).rstrip("/")
-        self.timeout = timeout
-        self.max_retries = max_retries
-        self.default_headers = dict(default_headers or {})
-
-    def _url(self, path: str) -> str:
-        return f"{self.base_url}{path if path.startswith('/') else '/' + path}"
-
-    def _headers(self, extra: Optional[Mapping[str, str]], idempotency_key: Optional[str]) -> Dict[str, str]:
-        h = dict(self.default_headers)
-        h["Authorization"] = f"Bearer {self.api_key}"
-        h["Content-Type"] = "application/json"
-        h["User-Agent"] = f"mate-ai-python/{__version__}"
-        if idempotency_key:
-            h["Idempotency-Key"] = idempotency_key
-        h.update(extra or {})
-        return h
-
-
-class MateClient(_Base):
-    def __init__(self, *, api_key: Optional[str] = None, base_url: Optional[str] = None,
-                 timeout: float = 60.0, max_retries: int = 2,
-                 default_headers: Optional[Mapping[str, str]] = None,
-                 http_client: Optional[httpx.Client] = None) -> None:
-        super().__init__(api_key, base_url, timeout, max_retries, default_headers)
-        self._http = http_client or httpx.Client()
-
-    def request(self, method: str, path: str, *, json_body: Any = None,
-                headers: Optional[Mapping[str, str]] = None, timeout: Optional[float] = None,
-                max_retries: Optional[int] = None, idempotency_key: Optional[str] = None) -> Any:
-        t = self.timeout if timeout is None else timeout
-        retries = self.max_retries if max_retries is None else max_retries
-        for attempt in range(retries + 1):
-            try:
-                r = self._http.request(method, self._url(path), json=json_body,
-                                       headers=self._headers(headers, idempotency_key), timeout=t)
-            except httpx.TimeoutException as e:
-                if attempt < retries:
-                    time.sleep(_backoff(attempt)); continue
-                raise MateTimeoutError(t) from e
-            except httpx.HTTPError as e:
-                if attempt < retries:
-                    time.sleep(_backoff(attempt)); continue
-                raise MateConnectionError("Unable to connect to the Mate API.") from e
-            if r.is_success:
-                return r.json()
-            if r.status_code in RETRYABLE and attempt < retries:
-                time.sleep(_backoff(attempt, r.headers.get("retry-after"))); continue
-            _raise_for(r, r.text)
-        raise MateConnectionError("Unable to connect to the Mate API.")
-
-    def stream(self, path: str, body: Any, *, headers: Optional[Mapping[str, str]] = None,
-               timeout: Optional[float] = None, idempotency_key: Optional[str] = None) -> Iterator[Dict[str, Any]]:
-        t = self.timeout if timeout is None else timeout
-        h = self._headers({"Accept": "text/event-stream", **(headers or {})}, idempotency_key)
         try:
-            with self._http.stream("POST", self._url(path), json=body, headers=h, timeout=t) as r:
-                if not r.is_success:
-                    r.read(); _raise_for(r, r.text)
-                yield from _iter_sse(r.iter_lines())
-        except httpx.TimeoutException as e:
-            raise MateTimeoutError(t) from e
-        except httpx.HTTPError as e:
-            raise MateConnectionError("Unable to connect to Mate streaming API.") from e
+            target = parsedate_to_datetime(retry_after_header)
+            if target.tzinfo is None:
+                target = target.replace(tzinfo=timezone.utc)
+            delta = (target - datetime.now(timezone.utc)).total_seconds()
+            return min(max(delta, 0.0), 30.0)
+        except (TypeError, ValueError):
+            pass
+    base = min(0.5 * (2 ** attempt), 8.0)
+    return base + random.uniform(0.0, 0.25)
+
+
+def _build_api_error(response: httpx.Response) -> MateAPIError:
+    request_id = response.headers.get("x-request-id") or response.headers.get("request-id")
+    message = f"Request failed with status {response.status_code}"
+    code: Optional[str] = None
+    body: Any = None
+    text = response.text
+    if text:
+        try:
+            body = json.loads(text)
+            if isinstance(body, dict):
+                err = body.get("error")
+                if isinstance(err, dict):
+                    if isinstance(err.get("message"), str):
+                        message = err["message"]
+                    if isinstance(err.get("code"), str):
+                        code = err["code"]
+                else:
+                    if isinstance(body.get("message"), str):
+                        message = body["message"]
+                    if isinstance(body.get("code"), str):
+                        code = body["code"]
+        except json.JSONDecodeError:
+            message = text
+    return MateAPIError(
+        message,
+        status=response.status_code,
+        code=code,
+        request_id=request_id,
+        body=body,
+    )
+
+
+def _resolve_api_key(api_key: Optional[str]) -> str:
+    resolved = api_key if api_key is not None else os.environ.get("MATE_API_KEY")
+    if not resolved:
+        raise MateError(
+            "Missing API key. Pass api_key='sk-mate-...' or set the MATE_API_KEY environment variable."
+        )
+    return resolved
+
+
+def _merge_headers(
+    api_key: str,
+    default_headers: Mapping[str, str],
+    extra_headers: Optional[Mapping[str, str]],
+    *,
+    is_stream: bool,
+    has_body: bool,
+) -> Dict[str, str]:
+    headers: Dict[str, str] = {
+        "Authorization": f"Bearer {api_key}",
+        "Accept": "text/event-stream" if is_stream else "application/json",
+        "User-Agent": f"mate-ai-python/{__version__}",
+    }
+    if has_body:
+        headers["Content-Type"] = "application/json"
+    headers.update(default_headers)
+    if extra_headers:
+        headers.update(extra_headers)
+    return headers
+
+
+class MateAI:
+    """Synchronous client for the Mate AI platform."""
+
+    def __init__(
+        self,
+        *,
+        api_key: Optional[str] = None,
+        base_url: Optional[str] = None,
+        timeout: float = DEFAULT_TIMEOUT,
+        max_retries: int = DEFAULT_MAX_RETRIES,
+        default_headers: Optional[Mapping[str, str]] = None,
+        http_client: Optional[httpx.Client] = None,
+    ) -> None:
+        self._api_key = _resolve_api_key(api_key)
+        self._base_url = (base_url or DEFAULT_BASE_URL).rstrip("/")
+        self._timeout = timeout
+        self._max_retries = max_retries
+        self._default_headers: Dict[str, str] = dict(default_headers or {})
+        self._owns_client = http_client is None
+        self._client = http_client or httpx.Client(timeout=timeout)
+
+        self.chat = Chat(self)
+        self.models = Models(self)
+        self.batches = Batches(self)
 
     def close(self) -> None:
-        self._http.close()
+        if self._owns_client:
+            self._client.close()
 
-    def __enter__(self): return self
-    def __exit__(self, *a: Any) -> None: self.close()
+    def __enter__(self) -> MateAI:
+        return self
 
+    def __exit__(self, *_: object) -> None:
+        self.close()
 
-class AsyncMateClient(_Base):
-    def __init__(self, *, api_key: Optional[str] = None, base_url: Optional[str] = None,
-                 timeout: float = 60.0, max_retries: int = 2,
-                 default_headers: Optional[Mapping[str, str]] = None,
-                 http_client: Optional[httpx.AsyncClient] = None) -> None:
-        super().__init__(api_key, base_url, timeout, max_retries, default_headers)
-        self._http = http_client or httpx.AsyncClient()
+    def _build_url(self, path: str) -> str:
+        return f"{self._base_url}{path if path.startswith('/') else '/' + path}"
 
-    async def request(self, method: str, path: str, *, json_body: Any = None,
-                      headers: Optional[Mapping[str, str]] = None, timeout: Optional[float] = None,
-                      max_retries: Optional[int] = None, idempotency_key: Optional[str] = None) -> Any:
-        t = self.timeout if timeout is None else timeout
-        retries = self.max_retries if max_retries is None else max_retries
-        for attempt in range(retries + 1):
+    def request(
+        self,
+        method: str,
+        path: str,
+        *,
+        json_body: Optional[Mapping[str, Any]] = None,
+        timeout: Optional[float] = None,
+        max_retries: Optional[int] = None,
+        headers: Optional[Mapping[str, str]] = None,
+    ) -> Dict[str, Any]:
+        url = self._build_url(path)
+        effective_timeout = self._timeout if timeout is None else timeout
+        effective_retries = self._max_retries if max_retries is None else max_retries
+        req_headers = _merge_headers(
+            self._api_key,
+            self._default_headers,
+            headers,
+            is_stream=False,
+            has_body=json_body is not None,
+        )
+
+        for attempt in range(effective_retries + 1):
             try:
-                r = await self._http.request(method, self._url(path), json=json_body,
-                                             headers=self._headers(headers, idempotency_key), timeout=t)
-            except httpx.TimeoutException as e:
-                if attempt < retries:
-                    await asyncio.sleep(_backoff(attempt)); continue
-                raise MateTimeoutError(t) from e
-            except httpx.HTTPError as e:
-                if attempt < retries:
-                    await asyncio.sleep(_backoff(attempt)); continue
-                raise MateConnectionError("Unable to connect to the Mate API.") from e
-            if r.is_success:
-                return r.json()
-            if r.status_code in RETRYABLE and attempt < retries:
-                await asyncio.sleep(_backoff(attempt, r.headers.get("retry-after"))); continue
-            _raise_for(r, r.text)
-        raise MateConnectionError("Unable to connect to the Mate API.")
+                response = self._client.request(
+                    method,
+                    url,
+                    json=dict(json_body) if json_body is not None else None,
+                    headers=req_headers,
+                    timeout=effective_timeout,
+                )
+            except httpx.TimeoutException as exc:
+                if attempt < effective_retries:
+                    time.sleep(_retry_delay(attempt, None))
+                    continue
+                raise APITimeoutError(effective_timeout) from exc
+            except httpx.TransportError as exc:
+                if attempt < effective_retries:
+                    time.sleep(_retry_delay(attempt, None))
+                    continue
+                raise APIConnectionError(str(exc) or "Network request failed", cause=exc) from exc
 
-    async def stream(self, path: str, body: Any, *, headers: Optional[Mapping[str, str]] = None,
-                     timeout: Optional[float] = None, idempotency_key: Optional[str] = None) -> AsyncIterator[Dict[str, Any]]:
-        t = self.timeout if timeout is None else timeout
-        h = self._headers({"Accept": "text/event-stream", **(headers or {})}, idempotency_key)
-        try:
-            async with self._http.stream("POST", self._url(path), json=body, headers=h, timeout=t) as r:
-                if not r.is_success:
-                    await r.aread(); _raise_for(r, r.text)
-                lines = [line async for line in r.aiter_lines()]
-                for event in _iter_sse(iter(lines)):
-                    yield event
-        except httpx.TimeoutException as e:
-            raise MateTimeoutError(t) from e
-        except httpx.HTTPError as e:
-            raise MateConnectionError("Unable to connect to Mate streaming API.") from e
+            if response.is_success:
+                if response.status_code == 204 or not response.content:
+                    return {}
+                return response.json()  # type: ignore[no-any-return]
 
-    async def close(self) -> None:
-        await self._http.aclose()
+            if attempt < effective_retries and _should_retry_status(response.status_code):
+                time.sleep(_retry_delay(attempt, response.headers.get("retry-after")))
+                continue
+            raise _build_api_error(response)
 
-    async def __aenter__(self): return self
-    async def __aexit__(self, *a: Any) -> None: await self.close()
+        raise APIConnectionError("Request failed after maximum retries")
+
+    def request_stream(
+        self,
+        method: str,
+        path: str,
+        *,
+        json_body: Mapping[str, Any],
+        timeout: Optional[float] = None,
+        headers: Optional[Mapping[str, str]] = None,
+    ) -> Iterator[Dict[str, Any]]:
+        url = self._build_url(path)
+        effective_timeout = self._timeout if timeout is None else timeout
+        req_headers = _merge_headers(
+            self._api_key,
+            self._default_headers,
+            headers,
+            is_stream=True,
+            has_body=True,
+        )
+
+        def _iter() -> Iterator[Dict[str, Any]]:
+            try:
+                with self._client.stream(
+                    method,
+                    url,
+                    json=dict(json_body),
+                    headers=req_headers,
+                    timeout=effective_timeout,
+                ) as response:
+                    if not response.is_success:
+                        response.read()
+                        raise _build_api_error(response)
+                    yield from parse_sse_stream(response.iter_text())
+            except httpx.TimeoutException as exc:
+                raise APITimeoutError(effective_timeout) from exc
+            except httpx.TransportError as exc:
+                raise APIConnectionError(str(exc) or "Network request failed", cause=exc) from exc
+
+        return _iter()
+
+
+class AsyncMateAI:
+    """Asynchronous client for the Mate AI platform."""
+
+    def __init__(
+        self,
+        *,
+        api_key: Optional[str] = None,
+        base_url: Optional[str] = None,
+        timeout: float = DEFAULT_TIMEOUT,
+        max_retries: int = DEFAULT_MAX_RETRIES,
+        default_headers: Optional[Mapping[str, str]] = None,
+        http_client: Optional[httpx.AsyncClient] = None,
+    ) -> None:
+        self._api_key = _resolve_api_key(api_key)
+        self._base_url = (base_url or DEFAULT_BASE_URL).rstrip("/")
+        self._timeout = timeout
+        self._max_retries = max_retries
+        self._default_headers: Dict[str, str] = dict(default_headers or {})
+        self._owns_client = http_client is None
+        self._client = http_client or httpx.AsyncClient(timeout=timeout)
+
+        self.chat = AsyncChat(self)
+        self.models = AsyncModels(self)
+        self.batches = AsyncBatches(self)
+
+    async def aclose(self) -> None:
+        if self._owns_client:
+            await self._client.aclose()
+
+    async def __aenter__(self) -> AsyncMateAI:
+        return self
+
+    async def __aexit__(self, *_: object) -> None:
+        await self.aclose()
+
+    def _build_url(self, path: str) -> str:
+        return f"{self._base_url}{path if path.startswith('/') else '/' + path}"
+
+    async def request(
+        self,
+        method: str,
+        path: str,
+        *,
+        json_body: Optional[Mapping[str, Any]] = None,
+        timeout: Optional[float] = None,
+        max_retries: Optional[int] = None,
+        headers: Optional[Mapping[str, str]] = None,
+    ) -> Dict[str, Any]:
+        url = self._build_url(path)
+        effective_timeout = self._timeout if timeout is None else timeout
+        effective_retries = self._max_retries if max_retries is None else max_retries
+        req_headers = _merge_headers(
+            self._api_key,
+            self._default_headers,
+            headers,
+            is_stream=False,
+            has_body=json_body is not None,
+        )
+
+        for attempt in range(effective_retries + 1):
+            try:
+                response = await self._client.request(
+                    method,
+                    url,
+                    json=dict(json_body) if json_body is not None else None,
+                    headers=req_headers,
+                    timeout=effective_timeout,
+                )
+            except httpx.TimeoutException as exc:
+                if attempt < effective_retries:
+                    await asyncio.sleep(_retry_delay(attempt, None))
+                    continue
+                raise APITimeoutError(effective_timeout) from exc
+            except httpx.TransportError as exc:
+                if attempt < effective_retries:
+                    await asyncio.sleep(_retry_delay(attempt, None))
+                    continue
+                raise APIConnectionError(str(exc) or "Network request failed", cause=exc) from exc
+
+            if response.is_success:
+                if response.status_code == 204 or not response.content:
+                    return {}
+                return response.json()  # type: ignore[no-any-return]
+
+            if attempt < effective_retries and _should_retry_status(response.status_code):
+                await asyncio.sleep(_retry_delay(attempt, response.headers.get("retry-after")))
+                continue
+            raise _build_api_error(response)
+
+        raise APIConnectionError("Request failed after maximum retries")
+
+    async def request_stream(
+        self,
+        method: str,
+        path: str,
+        *,
+        json_body: Mapping[str, Any],
+        timeout: Optional[float] = None,
+        headers: Optional[Mapping[str, str]] = None,
+    ) -> AsyncIterator[Dict[str, Any]]:
+        url = self._build_url(path)
+        effective_timeout = self._timeout if timeout is None else timeout
+        req_headers = _merge_headers(
+            self._api_key,
+            self._default_headers,
+            headers,
+            is_stream=True,
+            has_body=True,
+        )
+
+        async def _aiter() -> AsyncIterator[Dict[str, Any]]:
+            try:
+                async with self._client.stream(
+                    method,
+                    url,
+                    json=dict(json_body),
+                    headers=req_headers,
+                    timeout=effective_timeout,
+                ) as response:
+                    if not response.is_success:
+                        await response.aread()
+                        raise _build_api_error(response)
+                    async for item in aparse_sse_stream(response.aiter_text()):
+                        yield item
+            except httpx.TimeoutException as exc:
+                raise APITimeoutError(effective_timeout) from exc
+            except httpx.TransportError as exc:
+                raise APIConnectionError(str(exc) or "Network request failed", cause=exc) from exc
+
+        return _aiter()

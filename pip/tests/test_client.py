@@ -1,76 +1,138 @@
-import json
-
 import httpx
 import pytest
+import respx
 
-from mate_ai import AsyncMate, Mate, MateAPIError, MateRateLimitError
+from mate_ai import (
+    APITimeoutError,
+    AsyncMateAI,
+    MateAI,
+    MateAPIError,
+    MateError,
+)
 
-OK = {"id": "resp_test", "object": "response", "status": "completed", "model": "auto",
-      "output": [], "output_text": "Hello"}
 
-
-def make(handler, **kw):
-    return Mate(api_key="sk-mate-test", http_client=httpx.Client(transport=httpx.MockTransport(handler)), **kw)
-
-
-def test_requires_api_key(monkeypatch):
+def test_missing_api_key(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.delenv("MATE_API_KEY", raising=False)
-    with pytest.raises(ValueError, match="API key is required"):
-        Mate(api_key="")
+    with pytest.raises(MateError, match="Missing API key"):
+        MateAI()
 
 
-def test_posts_responses_request():
-    seen = {}
-
-    def handler(req):
-        seen["url"] = str(req.url); seen["auth"] = req.headers["authorization"]
-        seen["body"] = json.loads(req.content)
-        return httpx.Response(200, json=OK)
-
-    r = make(handler).responses.create(model="auto", input="Hi")
-    assert r["output_text"] == "Hello"
-    assert seen["url"] == "https://ai-api.edgicode.com/v1/responses"
-    assert seen["auth"] == "Bearer sk-mate-test"
-    assert seen["body"] == {"model": "auto", "input": "Hi"}
-
-
-def test_converts_api_errors():
-    h = lambda req: httpx.Response(400, json={"error": {"message": "Bad request", "code": "invalid_request"}})
-    with pytest.raises(MateAPIError) as e:
-        make(h, max_retries=0).responses.create(model="auto", input="Hi")
-    assert e.value.status == 400 and e.value.code == "invalid_request"
-
-
-def test_retries_then_rate_limit(monkeypatch):
-    monkeypatch.setattr("mate_ai._client.time.sleep", lambda s: None)
-    calls = []
-    def h(req):
-        calls.append(1); return httpx.Response(429, json={"error": {"message": "slow down"}})
-    with pytest.raises(MateRateLimitError):
-        make(h, max_retries=2).responses.create(model="auto", input="Hi")
-    assert len(calls) == 3
+@respx.mock
+def test_chat_completions_create() -> None:
+    route = respx.post("https://ai-api.edgicode.com/v1/chat/completions").mock(
+        return_value=httpx.Response(
+            200,
+            json={
+                "id": "chatcmpl_1",
+                "object": "chat.completion",
+                "choices": [
+                    {"index": 0, "message": {"role": "assistant", "content": "Hello!"}, "finish_reason": "stop"}
+                ],
+            },
+        )
+    )
+    with MateAI(api_key="sk-mate-test") as client:
+        res = client.chat.completions.create(
+            model="auto",
+            messages=[{"role": "user", "content": "Hi"}],
+        )
+    assert route.called
+    assert res["choices"][0]["message"]["content"] == "Hello!"
+    assert route.calls.last.request.headers["Authorization"] == "Bearer sk-mate-test"
 
 
-def test_streams_sse_events():
-    sse = ('data: {"type":"response.output_text.delta","delta":"He"}\n\n'
-           'data: {"type":"response.output_text.delta","delta":"llo"}\n\n'
-           'data: [DONE]\n\n')
-    h = lambda req: httpx.Response(200, text=sse, headers={"content-type": "text/event-stream"})
-    events = list(make(h).responses.create(model="auto", input="Hi", stream=True))
-    assert "".join(e["delta"] for e in events) == "Hello"
+@respx.mock
+def test_chat_completions_stream() -> None:
+    sse = (
+        'data: {"id":"1","choices":[{"delta":{"content":"Hi "}}]}\n\n'
+        ': keepalive\n\n'
+        'data: {"id":"1","choices":[{"delta":{"content":"there"}}]}\n\n'
+        'data: [DONE]\n\n'
+    )
+    respx.post("https://ai-api.edgicode.com/v1/chat/completions").mock(
+        return_value=httpx.Response(200, text=sse, headers={"Content-Type": "text/event-stream"})
+    )
+    with MateAI(api_key="sk-mate-test") as client:
+        chunks = list(
+            client.chat.completions.create(
+                model="auto",
+                messages=[{"role": "user", "content": "Hi"}],
+                stream=True,
+            )
+        )
+    assert "".join(c["choices"][0]["delta"]["content"] for c in chunks) == "Hi there"
 
 
-def test_retrieve_encodes_id():
-    seen = {}
-    def h(req):
-        seen["path"] = req.url.raw_path.decode(); return httpx.Response(200, json=OK)
-    make(h).responses.retrieve("resp/1")
-    assert seen["path"] == "/v1/responses/resp%2F1"
+@respx.mock
+def test_models_and_batches() -> None:
+    respx.get("https://ai-api.edgicode.com/v1/models").mock(
+        return_value=httpx.Response(200, json={"object": "list", "data": [{"id": "auto"}]})
+    )
+    respx.post("https://ai-api.edgicode.com/v1/batches").mock(
+        return_value=httpx.Response(200, json={"id": "batch_1", "status": "validating"})
+    )
+    respx.get("https://ai-api.edgicode.com/v1/batches").mock(
+        return_value=httpx.Response(200, json={"object": "list", "data": [{"id": "batch_1"}]})
+    )
+    with MateAI(api_key="sk-mate-test") as client:
+        assert client.models.list()["data"][0]["id"] == "auto"
+        created = client.batches.create(input_file_id="file_123")
+        assert created["id"] == "batch_1"
+        assert len(client.batches.list()["data"]) == 1
 
 
-async def test_async_client():
-    h = lambda req: httpx.Response(200, json=OK)
-    c = AsyncMate(api_key="sk-mate-test", http_client=httpx.AsyncClient(transport=httpx.MockTransport(h)))
-    r = await c.responses.create(model="auto", input="Hi")
-    assert r["output_text"] == "Hello"
-    await c.close()
+@respx.mock
+def test_retry_on_429_and_api_error() -> None:
+    respx.get("https://ai-api.edgicode.com/v1/models").mock(
+        side_effect=[
+            httpx.Response(429, headers={"Retry-After": "0"}, json={"error": {"message": "Slow down"}}),
+            httpx.Response(200, json={"object": "list", "data": []}),
+        ]
+    )
+    with MateAI(api_key="sk-mate-test", max_retries=1) as client:
+        assert client.models.list()["object"] == "list"
+
+    respx.get("https://ai-api.edgicode.com/v1/models").mock(
+        return_value=httpx.Response(
+            401,
+            headers={"x-request-id": "req_abc"},
+            json={"error": {"message": "Invalid key", "code": "invalid_api_key"}},
+        )
+    )
+    with MateAI(api_key="sk-mate-bad", max_retries=0) as client:
+        with pytest.raises(MateAPIError) as exc_info:
+            client.models.list()
+    assert exc_info.value.status == 401
+    assert exc_info.value.code == "invalid_api_key"
+    assert exc_info.value.request_id == "req_abc"
+
+
+@respx.mock
+def test_timeout_error() -> None:
+    respx.get("https://ai-api.edgicode.com/v1/models").mock(
+        side_effect=httpx.ReadTimeout("timed out")
+    )
+    with MateAI(api_key="sk-mate-test", timeout=0.1, max_retries=0) as client:
+        with pytest.raises(APITimeoutError):
+            client.models.list()
+
+
+@pytest.mark.asyncio
+@respx.mock
+async def test_async_client() -> None:
+    respx.get("https://ai-api.edgicode.com/v1/models").mock(
+        return_value=httpx.Response(200, json={"object": "list", "data": [{"id": "auto"}]})
+    )
+    sse = 'data: {"choices":[{"delta":{"content":"async"}}]}\n\ndata: [DONE]\n\n'
+    respx.post("https://ai-api.edgicode.com/v1/chat/completions").mock(
+        return_value=httpx.Response(200, text=sse, headers={"Content-Type": "text/event-stream"})
+    )
+    async with AsyncMateAI(api_key="sk-mate-test") as client:
+        assert (await client.models.list())["data"][0]["id"] == "auto"
+        stream = await client.chat.completions.create(
+            model="auto",
+            messages=[{"role": "user", "content": "Hi"}],
+            stream=True,
+        )
+        chunks = [c async for c in stream]
+    assert chunks[0]["choices"][0]["delta"]["content"] == "async"
