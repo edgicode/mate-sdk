@@ -1,6 +1,6 @@
-# mate-ai
+# @edgicode/mate-ai
 
-JavaScript/TypeScript SDK foundation for Edgicode Mate AI Platform. API host default: `https://ai-api.edgicode.com`; API key prefix: `sk-mate-`. SDK communicates with Mate endpoints; the backend must implement these API contracts.
+Official TypeScript/JavaScript SDK for the Mate AI platform (`https://ai-api.edgicode.com`).
 
 ## Install
 
@@ -8,48 +8,101 @@ JavaScript/TypeScript SDK foundation for Edgicode Mate AI Platform. API host def
 npm install @edgicode/mate-ai
 ```
 
-Node.js 18+ is required. Set `MATE_API_KEY=sk-mate-...` in server-side environment. Optional `MATE_BASE_URL` changes API origin.
+Requires Node.js 18+ (or any runtime with native `fetch`). Zero runtime dependencies.
 
-## Quick start
+## Setup
+
+```bash
+export MATE_API_KEY="sk-mate-..."
+```
 
 ```ts
-import Mate from "mate-ai";
-const client = new Mate({ apiKey: process.env.MATE_API_KEY });
-const response = await client.responses.create({
-  model: "auto",
-  input: "You are a helpful AI assistant. Explain AI to a beginner."
+import MateAI from "@edgicode/mate-ai";
+
+const mate = new MateAI({
+  apiKey: process.env.MATE_API_KEY,
 });
-console.log(response.output_text);
+```
+
+### Browser usage
+
+Instantiating `MateAI` in a browser throws by default to protect your `sk-mate-...` API key. Always proxy requests through a backend. If you explicitly need browser instantiation:
+
+```ts
+const mate = new MateAI({
+  apiKey: "sk-mate-...",
+  dangerouslyAllowBrowser: true,
+});
+```
+
+## Chat completions
+
+```ts
+const response = await mate.chat.completions.create({
+  model: "openai/gpt-4o-mini",
+  messages: [{ role: "user", content: "Ping" }],
+});
+
+console.log(response.choices[0]?.message.content);
 ```
 
 ## Streaming
 
 ```ts
-const events = await client.responses.create({ model:"auto", input:"Explain AI", stream:true });
-for await (const event of events) {
-  if (event.type === "response.output_text.delta") process.stdout.write(event.delta ?? "");
+const stream = await mate.chat.completions.create({
+  model: "groq/llama-3.3-70b-versatile",
+  messages: [{ role: "user", content: "Count to 5" }],
+  stream: true,
+});
+
+for await (const chunk of stream) {
+  process.stdout.write(chunk.choices[0]?.delta.content ?? "");
 }
 ```
 
-## Responses interface
+## Models
 
-`responses.create(params, options?)` accepts model, input, instructions, temperature, top_p, max_output_tokens, metadata, tools, tool_choice, parallel_tool_calls, previous_response_id, store, stream, and user. Type definitions are exported. `responses.retrieve(responseId, options?)` fetches an existing response at `/v1/responses/{response_id}`.
+```ts
+const { data } = await mate.models.list();
+console.log(data.map((m) => m.id));
+```
 
-Request options: `headers`, `signal`, `timeout` (ms), `maxRetries`, `idempotencyKey`. Client options: `apiKey`, `baseURL`, `timeout` (default 60000), `maxRetries` (default 2), `defaultHeaders`, and custom `fetch`. Retry behavior for regular JSON calls covers 408, 409, 429, 500, 502, 503, 504 and connection failures; streams are not auto-retried.
+## Batches
 
-Errors exported: `MateError`, `MateAPIError`, `MateRateLimitError`, `MateConnectionError`, `MateTimeoutError`.
+```ts
+const batch = await mate.batches.create({
+  input_file_id: "file_123",
+  endpoint: "/v1/chat/completions",
+  completion_window: "24h",
+});
 
-## Security
+const batches = await mate.batches.list();
+```
 
-Never place a secret `sk-mate` key in browser/client-side bundles, public repositories, or mobile app code. Keep keys server-side or in a secrets manager. The SDK does not persist credentials. Use the Mate dashboard to rotate or revoke credentials.
+## Error handling
 
-## Development
+```ts
+import MateAI, { MateAPIError, APITimeoutError } from "@edgicode/mate-ai";
+
+try {
+  await mate.chat.completions.create({
+    model: "openai/gpt-4o-mini",
+    messages: [{ role: "user", content: "Hello" }],
+  });
+} catch (err) {
+  if (err instanceof MateAPIError) {
+    console.error(err.status, err.code, err.requestId, err.message);
+  } else if (err instanceof APITimeoutError) {
+    console.error("Timed out:", err.message);
+  }
+}
+```
+
+## Build & publish
 
 ```bash
 npm install
 npm run typecheck
-npm test
 npm run build
+npm publish --access public
 ```
-
-This SDK currently targets the OpenAI-style Responses API shape and SSE event convention. Mate backend endpoint and feature availability remain platform-owned.

@@ -1,6 +1,45 @@
-import type { MateErrorBody } from "./types.js";
-export class MateError extends Error { readonly status?:number; readonly code?:string; readonly type?:string; readonly requestId?:string; readonly param?:string|null; readonly body?:unknown; constructor(message:string, o:{status?:number;code?:string;type?:string;requestId?:string;param?:string|null;body?:unknown;cause?:unknown}={}) { super(message,{cause:o.cause}); this.name="MateError"; this.status=o.status; this.code=o.code; this.type=o.type; this.requestId=o.requestId; this.param=o.param; this.body=o.body; } }
-export class MateAPIError extends MateError { constructor(body:MateErrorBody,status:number,requestId?:string,raw?:unknown) { super(body.message||`Mate API returned HTTP ${status}`,{status,code:body.code,type:body.type,param:body.param,requestId,body:raw}); this.name="MateAPIError"; } }
-export class MateConnectionError extends MateError { constructor(message:string,cause?:unknown) { super(message,{cause}); this.name="MateConnectionError"; } }
-export class MateTimeoutError extends MateConnectionError { constructor(timeout:number,cause?:unknown) { super(`Mate request timed out after ${timeout}ms`,cause); this.name="MateTimeoutError"; } }
-export class MateRateLimitError extends MateAPIError { constructor(body:MateErrorBody,status:number,requestId?:string,raw?:unknown) { super(body,status,requestId,raw); this.name="MateRateLimitError"; } }
+export class MateError extends Error {
+  constructor(message: string) {
+    super(message);
+    this.name = "MateError";
+  }
+}
+
+export class MateAPIError extends MateError {
+  readonly status: number;
+  readonly code?: string;
+  readonly requestId?: string;
+  readonly body?: unknown;
+
+  constructor(options: {
+    message: string;
+    status: number;
+    code?: string;
+    requestId?: string;
+    body?: unknown;
+  }) {
+    super(options.message);
+    this.name = "MateAPIError";
+    this.status = options.status;
+    this.code = options.code;
+    this.requestId = options.requestId;
+    this.body = options.body;
+  }
+}
+
+export class APIConnectionError extends MateError {
+  override readonly cause?: unknown;
+
+  constructor(message: string, cause?: unknown) {
+    super(message);
+    this.name = "APIConnectionError";
+    this.cause = cause;
+  }
+}
+
+export class APITimeoutError extends APIConnectionError {
+  constructor(timeoutMs: number) {
+    super(`Request timed out after ${timeoutMs}ms`);
+    this.name = "APITimeoutError";
+  }
+}

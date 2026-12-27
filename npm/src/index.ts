@@ -1,9 +1,49 @@
-import { MateClient } from "./client.js";
-import { Responses } from "./resources/responses.js";
-import type { MateClientOptions } from "./types.js";
-export class Mate extends MateClient { readonly responses:Responses; constructor(options:MateClientOptions={}){super(options);this.responses=new Responses(this);} }
-export default Mate;
-export { MateClient } from "./client.js";
-export { Responses } from "./resources/responses.js";
-export * from "./errors.js";
-export * from "./types.js";
+import { BaseClient } from "./client";
+import { Batches } from "./resources/batches";
+import { Chat } from "./resources/chat";
+import { Models } from "./resources/models";
+import { MateClientOptions } from "./types";
+
+export class MateAI extends BaseClient {
+  readonly chat: Chat;
+  readonly models: Models;
+  readonly batches: Batches;
+
+  constructor(options: MateClientOptions = {}) {
+    super(options);
+    this.chat = new Chat(this);
+    this.models = new Models(this);
+    this.batches = new Batches(this);
+  }
+}
+
+export default MateAI;
+
+export {
+  APIConnectionError,
+  APITimeoutError,
+  MateAPIError,
+  MateError,
+} from "./errors";
+
+export type {
+  Batch,
+  BatchCreateParams,
+  BatchListResponse,
+  BatchStatus,
+  ChatCompletion,
+  ChatCompletionChoice,
+  ChatCompletionChunk,
+  ChatCompletionChunkChoice,
+  ChatCompletionCreateParams,
+  ChatCompletionCreateParamsBase,
+  ChatCompletionCreateParamsNonStreaming,
+  ChatCompletionCreateParamsStreaming,
+  ChatMessage,
+  ChatRole,
+  MateClientOptions,
+  Model,
+  ModelListResponse,
+  RequestOptions,
+  TokenUsage,
+} from "./types";

@@ -1,16 +1,266 @@
-import { MateConnectionError, MateAPIError, MateRateLimitError, MateTimeoutError } from "./errors.js";
-import type { MateClientOptions, RequestOptions, MateErrorBody, ResponseStreamEvent } from "./types.js";
-const DEFAULT_BASE_URL="https://ai-api.edgicode.com";
-const RETRYABLE=new Set([408,409,429,500,502,503,504]);
-export class MateClient {
- readonly apiKey:string; readonly baseURL:string; readonly timeout:number; readonly maxRetries:number; readonly defaultHeaders:Record<string,string>; protected fetcher:typeof fetch;
- constructor(options:MateClientOptions={}) { const key=options.apiKey??(typeof process!=="undefined"?process.env?.MATE_API_KEY:undefined); if(!key) throw new Error("Mate API key is required. Pass apiKey or set MATE_API_KEY."); this.apiKey=key; this.baseURL=(options.baseURL??(typeof process!=="undefined"?process.env?.MATE_BASE_URL:undefined)??DEFAULT_BASE_URL).replace(/\/+$/,""); this.timeout=options.timeout??60000; this.maxRetries=options.maxRetries??2; this.defaultHeaders=options.defaultHeaders??{}; this.fetcher=options.fetch??globalThis.fetch; if(!this.fetcher) throw new Error("Fetch API implementation required (Node.js 18+)."); }
- async request<T>(path:string,init:RequestInit={},options:RequestOptions={}):Promise<T> { const timeout=options.timeout??this.timeout, retries=options.maxRetries??this.maxRetries; let last:unknown; for(let attempt=0;attempt<=retries;attempt++){const {controller,timer,cleanup}=this.controller(timeout,options.signal); try {const response=await this.fetcher(this.url(path),{...init,headers:this.headers(init.headers,options),signal:controller.signal}); if(response.ok)return await response.json() as T; const raw=await response.text(), body=parseError(raw)??{message:raw||`HTTP ${response.status}`}, rid=response.headers.get("x-request-id")??response.headers.get("request-id")??undefined; if(response.status===429)throw new MateRateLimitError(body,response.status,rid,raw); const error=new MateAPIError(body,response.status,rid,raw); if(RETRYABLE.has(response.status)&&attempt<retries){last=error;await sleep(backoff(attempt,response.headers.get("retry-after")));continue;} throw error; } catch(e){if(e instanceof MateAPIError)throw e; if(controller.signal.aborted){if(options.signal?.aborted)throw new MateConnectionError("Mate request was aborted by the caller.",options.signal.reason);throw new MateTimeoutError(timeout,e);} last=new MateConnectionError("Unable to connect to the Mate API.",e); if(attempt<retries){await sleep(backoff(attempt));continue;} throw last;} finally{clearTimeout(timer);cleanup();}} throw last; }
- async stream(path:string,body:unknown,options:RequestOptions={}):Promise<AsyncIterable<ResponseStreamEvent>> {const timeout=options.timeout??this.timeout,{controller,timer,cleanup}=this.controller(timeout,options.signal); let res:Response; try{res=await this.fetcher(this.url(path),{method:"POST",headers:this.headers({Accept:"text/event-stream"},options),body:JSON.stringify(body),signal:controller.signal});}catch(e){clearTimeout(timer);cleanup();if(controller.signal.aborted)throw new MateTimeoutError(timeout,e);throw new MateConnectionError("Unable to connect to Mate streaming API.",e);} if(!res.ok){const raw=await res.text();clearTimeout(timer);cleanup();const bodyError=parseError(raw)??{message:raw||`HTTP ${res.status}`};if(res.status===429)throw new MateRateLimitError(bodyError,res.status,res.headers.get("x-request-id")??undefined,raw);throw new MateAPIError(bodyError,res.status,res.headers.get("x-request-id")??undefined,raw);} if(!res.body){clearTimeout(timer);cleanup();throw new MateConnectionError("Mate streaming response did not contain a body.");} const reader=res.body.getReader(), decoder=new TextDecoder(); return (async function*(){let buffer="";try{while(true){const {done,value}=await reader.read();if(done)break;buffer+=decoder.decode(value,{stream:true}).replace(/\r\n/g,"\n");let pos:number;while((pos=buffer.indexOf("\n\n"))>=0){const chunk=buffer.slice(0,pos);buffer=buffer.slice(pos+2);const data=chunk.split("\n").filter(l=>l.startsWith("data:")).map(l=>l.slice(5).trim()).join("\n");if(!data||data==="[DONE]")continue;try{yield JSON.parse(data) as ResponseStreamEvent;}catch{throw new MateConnectionError("Mate sent an invalid SSE event.",data);}}}}finally{reader.releaseLock();clearTimeout(timer);cleanup();}})(); }
- private url(path:string){return `${this.baseURL.replace(/\/+$/ ,"")}${path.startsWith("/")?path:`/${path}`}`;}
- private headers(extra:HeadersInit|undefined,options:RequestOptions){const h=new Headers(this.defaultHeaders);h.set("Authorization",`Bearer ${this.apiKey}`);h.set("Content-Type","application/json");h.set("User-Agent","mate-ai-js/0.1.0");if(options.idempotencyKey)h.set("Idempotency-Key",options.idempotencyKey);for(const[k,v]of Object.entries(options.headers??{}))h.set(k,v);for(const[k,v]of new Headers(extra))h.set(k,v);return h;}
- private controller(timeout:number,external?:AbortSignal){const controller=new AbortController(),timer=setTimeout(()=>controller.abort(new Error("timeout")),timeout),abort=()=>controller.abort(external?.reason);external?.addEventListener("abort",abort,{once:true});return{controller,timer,cleanup:()=>external?.removeEventListener("abort",abort)};}
+import {
+  APIConnectionError,
+  APITimeoutError,
+  MateAPIError,
+  MateError,
+} from "./errors";
+import { parseSSEStream } from "./streaming";
+import { MateClientOptions, RequestOptions } from "./types";
+
+const DEFAULT_BASE_URL = "https://ai-api.edgicode.com";
+const DEFAULT_TIMEOUT_MS = 60_000;
+const DEFAULT_MAX_RETRIES = 2;
+
+function isBrowser(): boolean {
+  return (
+    typeof window !== "undefined" &&
+    typeof window.document !== "undefined"
+  );
 }
-function parseError(raw:string):MateErrorBody|undefined{try{const x=JSON.parse(raw) as {error?:MateErrorBody}|MateErrorBody;if("error"in x&&x.error)return x.error;if("message"in x)return x as MateErrorBody;}catch{}return undefined;}
-function backoff(attempt:number,retryAfter:string|null=null){const s=retryAfter?Number(retryAfter):NaN;if(Number.isFinite(s)&&s>=0)return Math.min(s*1000,30000);return Math.min(500*2**attempt+Math.random()*250,10000);}
-function sleep(ms:number){return new Promise<void>(r=>setTimeout(r,ms));}
+
+function readEnv(name: string): string | undefined {
+  const proc = (
+    globalThis as { process?: { env?: Record<string, string | undefined> } }
+  ).process;
+  return proc?.env?.[name];
+}
+
+function sleep(ms: number, signal?: AbortSignal): Promise<void> {
+  return new Promise((resolve, reject) => {
+    if (signal?.aborted) {
+      reject(new APIConnectionError("Request aborted"));
+      return;
+    }
+    const timer = setTimeout(() => {
+      signal?.removeEventListener("abort", onAbort);
+      resolve();
+    }, ms);
+    const onAbort = () => {
+      clearTimeout(timer);
+      reject(new APIConnectionError("Request aborted"));
+    };
+    signal?.addEventListener("abort", onAbort, { once: true });
+  });
+}
+
+function shouldRetryStatus(status: number): boolean {
+  return status === 408 || status === 409 || status === 429 || status >= 500;
+}
+
+function retryDelayMs(attempt: number, retryAfterHeader: string | null): number {
+  if (retryAfterHeader) {
+    const seconds = Number(retryAfterHeader);
+    if (!Number.isNaN(seconds) && seconds >= 0) {
+      return Math.min(seconds * 1000, 30_000);
+    }
+    const dateMs = Date.parse(retryAfterHeader);
+    if (!Number.isNaN(dateMs)) {
+      return Math.min(Math.max(dateMs - Date.now(), 0), 30_000);
+    }
+  }
+  const base = Math.min(500 * 2 ** attempt, 8_000);
+  return base + Math.floor(Math.random() * 250);
+}
+
+export class BaseClient {
+  protected readonly apiKey: string;
+  protected readonly baseURL: string;
+  protected readonly timeout: number;
+  protected readonly maxRetries: number;
+  protected readonly defaultHeaders: Record<string, string>;
+  protected readonly fetchImpl: typeof fetch;
+
+  constructor(options: MateClientOptions = {}) {
+    if (isBrowser() && !options.dangerouslyAllowBrowser) {
+      throw new MateError(
+        "MateAI cannot be used in a browser environment by default because it exposes your sk-mate-... API key. Call MateAI from a server, or pass dangerouslyAllowBrowser: true to override.",
+      );
+    }
+
+    const apiKey = options.apiKey ?? readEnv("MATE_API_KEY");
+    if (!apiKey) {
+      throw new MateError(
+        "Missing API key. Pass { apiKey: 'sk-mate-...' } or set the MATE_API_KEY environment variable.",
+      );
+    }
+
+    const fetchImpl = options.fetch ?? globalThis.fetch;
+    if (typeof fetchImpl !== "function") {
+      throw new MateError(
+        "No fetch implementation found. Use Node 18+ or pass a custom fetch function.",
+      );
+    }
+
+    this.apiKey = apiKey;
+    this.baseURL = (options.baseURL ?? DEFAULT_BASE_URL).replace(/\/+$/, "");
+    this.timeout = options.timeout ?? DEFAULT_TIMEOUT_MS;
+    this.maxRetries = options.maxRetries ?? DEFAULT_MAX_RETRIES;
+    this.defaultHeaders = options.defaultHeaders ?? {};
+    this.fetchImpl = fetchImpl;
+  }
+
+  async request<T>(
+    method: string,
+    path: string,
+    body?: unknown,
+    options?: RequestOptions,
+  ): Promise<T> {
+    const response = await this.fetchWithRetry(method, path, body, options, false);
+    if (response.status === 204) {
+      return undefined as T;
+    }
+    const text = await response.text();
+    if (!text) {
+      return undefined as T;
+    }
+    return JSON.parse(text) as T;
+  }
+
+  async requestStream<T>(
+    method: string,
+    path: string,
+    body: unknown,
+    options?: RequestOptions,
+  ): Promise<AsyncIterable<T>> {
+    const response = await this.fetchWithRetry(method, path, body, options, true);
+    if (!response.body) {
+      throw new MateError("Streaming response did not include a readable body.");
+    }
+    return parseSSEStream<T>(response.body, options?.signal);
+  }
+
+  private async fetchWithRetry(
+    method: string,
+    path: string,
+    body: unknown,
+    options: RequestOptions | undefined,
+    isStream: boolean,
+  ): Promise<Response> {
+    const url = `${this.baseURL}${path.startsWith("/") ? path : `/${path}`}`;
+    const timeout = options?.timeout ?? this.timeout;
+    const maxRetries = options?.maxRetries ?? this.maxRetries;
+
+    const headers: Record<string, string> = {
+      Authorization: `Bearer ${this.apiKey}`,
+      Accept: isStream ? "text/event-stream" : "application/json",
+      ...this.defaultHeaders,
+      ...options?.headers,
+    };
+
+    if (body !== undefined) {
+      headers["Content-Type"] = "application/json";
+    }
+
+    const payload = body !== undefined ? JSON.stringify(body) : undefined;
+
+    for (let attempt = 0; attempt <= maxRetries; attempt++) {
+      const controller = new AbortController();
+      let timedOut = false;
+
+      const onExternalAbort = () => controller.abort();
+      if (options?.signal) {
+        if (options.signal.aborted) {
+          throw new APIConnectionError("Request aborted");
+        }
+        options.signal.addEventListener("abort", onExternalAbort, { once: true });
+      }
+
+      const timer = setTimeout(() => {
+        timedOut = true;
+        controller.abort();
+      }, timeout);
+
+      try {
+        const response = await this.fetchImpl(url, {
+          method,
+          headers,
+          body: payload,
+          signal: controller.signal,
+        });
+
+        clearTimeout(timer);
+        options?.signal?.removeEventListener("abort", onExternalAbort);
+
+        if (response.ok) {
+          return response;
+        }
+
+        const retryAfter = response.headers.get("retry-after");
+        if (attempt < maxRetries && shouldRetryStatus(response.status)) {
+          await sleep(retryDelayMs(attempt, retryAfter), options?.signal);
+          continue;
+        }
+
+        throw await this.buildAPIError(response);
+      } catch (err) {
+        clearTimeout(timer);
+        options?.signal?.removeEventListener("abort", onExternalAbort);
+
+        if (err instanceof MateAPIError) {
+          throw err;
+        }
+
+        if (timedOut) {
+          if (attempt < maxRetries) {
+            await sleep(retryDelayMs(attempt, null), options?.signal);
+            continue;
+          }
+          throw new APITimeoutError(timeout);
+        }
+
+        if (options?.signal?.aborted) {
+          throw new APIConnectionError("Request aborted", err);
+        }
+
+        if (attempt < maxRetries) {
+          await sleep(retryDelayMs(attempt, null), options?.signal);
+          continue;
+        }
+
+        throw new APIConnectionError(
+          err instanceof Error ? err.message : "Network request failed",
+          err,
+        );
+      }
+    }
+
+    throw new APIConnectionError("Request failed after maximum retries");
+  }
+
+  private async buildAPIError(response: Response): Promise<MateAPIError> {
+    const requestId =
+      response.headers.get("x-request-id") ??
+      response.headers.get("request-id") ??
+      undefined;
+
+    let body: unknown;
+    let message = `Request failed with status ${response.status}`;
+    let code: string | undefined;
+
+    const text = await response.text().catch(() => "");
+    if (text) {
+      try {
+        body = JSON.parse(text);
+        if (typeof body === "object" && body !== null) {
+          const obj = body as {
+            error?: { message?: string; code?: string };
+            message?: string;
+            code?: string;
+          };
+          message = obj.error?.message ?? obj.message ?? message;
+          code = obj.error?.code ?? obj.code;
+        }
+      } catch {
+        message = text;
+      }
+    }
+
+    return new MateAPIError({
+      message,
+      status: response.status,
+      code,
+      requestId,
+      body,
+    });
+  }
+}
