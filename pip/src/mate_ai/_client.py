@@ -191,7 +191,10 @@ class MateAI:
             if response.is_success:
                 if response.status_code == 204 or not response.content:
                     return {}
-                return response.json()  # type: ignore[no-any-return]
+                data = response.json()
+                if not isinstance(data, dict):
+                    raise MateError("Expected JSON object response from API.")
+                return data
 
             if attempt < effective_retries and _should_retry_status(response.status_code):
                 time.sleep(_retry_delay(attempt, response.headers.get("retry-after")))
@@ -322,7 +325,10 @@ class AsyncMateAI:
             if response.is_success:
                 if response.status_code == 204 or not response.content:
                     return {}
-                return response.json()  # type: ignore[no-any-return]
+                data = response.json()
+                if not isinstance(data, dict):
+                    raise MateError("Expected JSON object response from API.")
+                return data
 
             if attempt < effective_retries and _should_retry_status(response.status_code):
                 await asyncio.sleep(_retry_delay(attempt, response.headers.get("retry-after")))
