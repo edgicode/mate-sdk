@@ -3,7 +3,7 @@ name: Publish JavaScript SDK
 on:
   push:
     tags:
-      - 'js-v*'
+      - 'npm-v*'
   workflow_dispatch:
     inputs:
       dry_run:
@@ -21,7 +21,7 @@ jobs:
 
     defaults:
       run:
-        working-directory: javascript
+        working-directory: npm
 
     steps:
       - name: Checkout repository

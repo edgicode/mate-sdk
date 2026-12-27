@@ -7,7 +7,7 @@
   "repository": {
     "type": "git",
     "url": "https://github.com/edgicode/mate-sdk.git",
-    "directory": "javascript"
+    "directory": "npm"
   },
   "homepage": "https://github.com/edgicode/mate-sdk#readme",
   "bugs": {
